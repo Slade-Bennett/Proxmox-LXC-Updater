@@ -9,7 +9,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Slade-Bennett/Proxmox-LXC-Updater?labelColor=2b3034&color=c4342d" alt="License"></a>
 </p>
 
-LXC Updater updates the packages in all your Proxmox containers with one command. It works out which package manager each container uses, takes a snapshot first so you can undo a bad update, and puts containers that were stopped back the way they were.
+LXC Updater updates the packages in all your Proxmox containers with one command. It works out which package manager each container uses, takes a snapshot before changing anything so you can undo a bad update, and puts containers that were stopped back the way they were.
 
 ## Install
 
@@ -42,11 +42,20 @@ Containers are updated one at a time. For each one:
 | **Check** | Skips templates and anything on your [exclude list](#skipping-containers) |
 | **Start** | Starts the container if it was stopped |
 | **Detect** | Looks for `dnf`, `yum` or `apt-get` inside the container |
+| **Look for updates** | Refreshes the package lists. If there is nothing to update, it goes straight to the last step |
 | **Snapshot** | Takes a snapshot where the storage supports it, and keeps the two newest |
 | **Update** | Upgrades all packages, then removes ones no longer needed |
 | **Restore** | Shuts the container down again if it was stopped before |
 
 Containers that were already running stay running. One that fails or hangs is counted as failed, and the rest still get updated.
+
+Closing the shell doesn't stop a run. To follow it again, open the log:
+
+```bash
+tail -f /var/log/lxc-update/$(date +%F).log
+```
+
+Ctrl+C finishes the container it is working on, shuts it down if it was stopped before, and then ends the run.
 
 > [!NOTE]
 > Containers need internet access. Those using another package manager, such as `apk` on Alpine, are counted as failed. Add them to the exclude list.
@@ -187,7 +196,7 @@ Environment=LXC_UPDATE_SNAPSHOT_KEEP=5
 Start with the newest file in `/var/log/lxc-update/`. It holds the full output of the package managers, which the screen leaves out.
 
 <details>
-<summary><b>&quot;Failed package update&quot;</b></summary>
+<summary><b>&quot;Failed to check for updates&quot;</b></summary>
 
 The container couldn't download its package lists. Check its network first, then its repositories. A single repository that can't be reached is enough to fail an apt container.
 
