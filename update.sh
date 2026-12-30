@@ -8,7 +8,7 @@
 
 set -uo pipefail
 
-VERSION="2.2"
+VERSION="2.2.1"
 
 # cron only searches /usr/bin and /bin, but Proxmox keeps pct in /usr/sbin
 export PATH="$PATH:/usr/sbin:/sbin"
@@ -339,91 +339,117 @@ snapshot_container() {
 # Runs a single command inside a container, bounded by a timeout so one
 # hung container can't block the whole run. No stdin, so that nothing inside
 # can wait for an answer or change the settings of the terminal.
+#
+# It runs in the background so that Ctrl+C is answered right away while the
+# step itself finishes. env undoes what this script does with signals, since
+# services restarted by an update would otherwise inherit it.
+SIGNALLED=false
 run_in_container() {
-    local ctid=$1
+    local ctid=$1 pid rc
     shift
-    timeout "$CONTAINER_TIMEOUT" pct exec "$ctid" -- "$@" </dev/null
+    timeout "$CONTAINER_TIMEOUT" env --default-signal=HUP,INT,QUIT \
+        pct exec "$ctid" -- "$@" </dev/null 3>&- &
+    pid=$!
+    while true; do
+        SIGNALLED=false
+        wait "$pid"
+        rc=$?
+        # A signal ends the wait, not the step
+        [[ "$SIGNALLED" == true && "$rc" -gt 128 ]] || break
+    done
+    return "$rc"
 }
 
-# For the first step that needs the network. A container that was only just
-# started may not have an address yet, so it gets a few tries.
-run_with_retry() {
-    local ctid=$1 try rc=1
-    local tries=1
+# Refreshes the package lists and looks for updates.
+# Returns: 0 nothing to update, 1 failed, 100 updates available (the code that
+# dnf and yum use themselves)
+refresh_packages() {
+    local ctid=$1
+    case "$2" in
+        apt)
+            # Without Error-Mode=any, apt-get reports success even when it
+            # couldn't reach a single server. Older versions ignore it.
+            run_in_container "$ctid" env DEBIAN_FRONTEND=noninteractive \
+                apt-get update -qq -o APT::Update::Error-Mode=any || return 1
+            # Simulates the upgrade: each package it would install is an "Inst" line
+            # shellcheck disable=SC2016 # expands inside the container
+            run_in_container "$ctid" sh -c \
+                'out=$(apt-get -s upgrade) || exit 1; case "$out" in *"Inst "*) exit 100 ;; esac'
+            ;;
+        dnf)
+            # --refresh stops it from trusting old metadata when the servers
+            # can't be reached
+            run_in_container "$ctid" dnf check-update --refresh -q
+            ;;
+        yum)
+            run_in_container "$ctid" yum check-update -q
+            ;;
+    esac
+    case $? in
+        0)   return 0 ;;
+        100) return 100 ;;
+        *)   return 1 ;;
+    esac
+}
+
+# A container that was only just started may not have an address yet, so it
+# gets a few tries.
+check_for_updates() {
+    local try rc=1 tries=1
     [[ "$WAS_STOPPED" == true ]] && tries=3
     for ((try=1; try<=tries; try++)); do
-        run_in_container "$@"
+        refresh_packages "$1" "$2"
         rc=$?
-        # 124 = timed out, trying again would only wait that long again
-        [[ "$rc" -eq 0 || "$rc" -eq 124 ]] && break
+        [[ "$rc" -ne 1 || "$STOPPING" == true ]] && break
         [[ "$try" -lt "$tries" ]] && sleep "$RETRY_DELAY"
     done
     return "$rc"
 }
 
-# Refresh + upgrade + cleanup for a container, dispatched by package manager.
+# Upgrade + cleanup for a container, dispatched by package manager.
 # Sets UPDATE_FAIL_STAGE so the caller can log which step failed.
-# Returns: 0 success, 1 fatal failure (update/upgrade), 2 cleanup-only failure
+# Returns: 0 success, 1 fatal failure (upgrade), 2 cleanup-only failure
 # (autoremove) which is logged as a warning but not treated as an overall
-# failure, matching the original apt-only behavior.
+# failure.
 UPDATE_FAIL_STAGE=""
 
 update_container_packages() {
     local ctid=$1
-    local pkg_mgr=$2
+    local -a upgrade autoremove
 
-    case "$pkg_mgr" in
+    case "$2" in
         apt)
-            # Without Error-Mode=any, apt-get reports success even when it
-            # couldn't reach a single server. Older versions ignore it.
-            if ! run_with_retry "$ctid" env DEBIAN_FRONTEND=noninteractive \
-                apt-get update -qq -o APT::Update::Error-Mode=any; then
-                UPDATE_FAIL_STAGE="update"
-                return 1
-            fi
-            if ! run_in_container "$ctid" env DEBIAN_FRONTEND=noninteractive \
-                apt-get upgrade -y -qq -o Dpkg::Options::="--force-confold"; then
-                UPDATE_FAIL_STAGE="upgrade"
-                return 1
-            fi
-            if ! run_in_container "$ctid" env DEBIAN_FRONTEND=noninteractive \
-                apt-get autoremove -y -qq -o Dpkg::Options::="--force-confold"; then
-                UPDATE_FAIL_STAGE="autoremove"
-                return 2
-            fi
+            local -a apt=(env DEBIAN_FRONTEND=noninteractive apt-get -y -qq -o Dpkg::Options::="--force-confold")
+            upgrade=("${apt[@]}" upgrade)
+            autoremove=("${apt[@]}" autoremove)
             ;;
         dnf)
-            # dnf refreshes metadata and upgrades in one step - no separate
-            # "update" phase like apt has. --refresh stops it from trusting
-            # old metadata when the servers can't be reached.
-            if ! run_with_retry "$ctid" dnf upgrade --refresh -y -q; then
-                UPDATE_FAIL_STAGE="upgrade"
-                return 1
-            fi
-            if ! run_in_container "$ctid" dnf autoremove -y -q; then
-                UPDATE_FAIL_STAGE="autoremove"
-                return 2
-            fi
+            upgrade=(dnf upgrade -y -q)
+            autoremove=(dnf autoremove -y -q)
             ;;
         yum)
-            if ! run_with_retry "$ctid" yum update -y -q; then
-                UPDATE_FAIL_STAGE="update"
-                return 1
-            fi
-            # autoremove may not exist on older yum (RHEL7-era) - treated the
-            # same as apt's cleanup step: non-fatal if it fails.
-            if ! run_in_container "$ctid" yum autoremove -y -q; then
-                UPDATE_FAIL_STAGE="autoremove"
-                return 2
-            fi
-            ;;
-        *)
-            UPDATE_FAIL_STAGE="detect"
-            return 1
+            # autoremove may not exist on older yum (RHEL7-era), which is one
+            # reason why a failure there isn't fatal
+            upgrade=(yum update -y -q)
+            autoremove=(yum autoremove -y -q)
             ;;
     esac
 
+    UPDATE_FAIL_STAGE="upgrade"
+    run_in_container "$ctid" "${upgrade[@]}" || return 1
+    UPDATE_FAIL_STAGE="autoremove"
+    run_in_container "$ctid" "${autoremove[@]}" || return 2
     return 0
+}
+
+# Ctrl+C or a stop request: finish the container at hand, so that no package is
+# left half installed and no container is left running, then end the run.
+STOPPING=false
+request_stop() {
+    SIGNALLED=true
+    [[ "$STOPPING" == true ]] && return
+    STOPPING=true
+    log_warn "Stopping after this container. Please wait, its current step has to finish." >&3
 }
 
 # -----------------------------------------------------------------------------
@@ -479,6 +505,12 @@ fi
 
 log_info "Starting LXC updates: $(date)"
 
+# Keep going when the shell is closed: stopping halfway would leave containers
+# running that were only started for their update. The log has the output.
+exec 3>&1
+trap '' HUP
+trap request_stop INT TERM
+
 if [[ ${#TARGET_CONTAINERS[@]} -gt 0 ]]; then
     CTIDS="${TARGET_CONTAINERS[*]}"
     log_info "Targeting explicitly requested container(s): $CTIDS (exclude list ignored)"
@@ -494,6 +526,8 @@ FAILED=0
 SKIPPED=0
 
 for CTID in $CTIDS; do
+    [[ "$STOPPING" == true ]] && break
+
     # Exclude list only applies when no explicit -c/--container targets were given
     if [[ ${#TARGET_CONTAINERS[@]} -eq 0 ]] && [[ " $EXCLUDE_LIST " == *" $CTID "* ]]; then
         log_warn "Skipping container $CTID (excluded)"
@@ -511,7 +545,7 @@ for CTID in $CTIDS; do
     log_info "Updating container $CTID..."
 
     if [[ "$DRY_RUN" == true ]]; then
-        log_info "[DRY RUN] Would start (if stopped), detect package manager, snapshot (if enabled and supported), update/upgrade/autoremove, then restore original state for $CTID"
+        log_info "[DRY RUN] Would start (if stopped), look for updates and, if there are any, take a snapshot (if enabled and supported), upgrade and autoremove, then restore original state for $CTID"
         ((SUCCESS++))
         continue
     fi
@@ -539,6 +573,25 @@ for CTID in $CTIDS; do
         ((FAILED++))
         [[ "$WAS_STOPPED" == true ]] && stop_container "$CTID"
         continue
+    fi
+
+    # Look for updates first, so that a snapshot is only taken when there is
+    # something to undo
+    check_for_updates "$CTID" "$PKG_MGR" &>> "$LOGFILE"
+    RESULT=$?
+    if [[ "$RESULT" -eq 1 ]]; then
+        log_error "Failed to check for updates on $CTID ($PKG_MGR)"
+        ((FAILED++))
+        [[ "$WAS_STOPPED" == true ]] && stop_container "$CTID"
+        continue
+    elif [[ "$RESULT" -eq 0 ]]; then
+        log_success "Container $CTID is already up to date ($PKG_MGR)"
+        ((SUCCESS++))
+        [[ "$WAS_STOPPED" == true ]] && stop_container "$CTID"
+        continue
+    elif [[ "$STOPPING" == true ]]; then
+        [[ "$WAS_STOPPED" == true ]] && stop_container "$CTID"
+        break
     fi
 
     if ! snapshot_container "$CTID"; then
@@ -574,7 +627,11 @@ done
 # -----------------------------------------------------------------------------
 
 echo ""
-log_success "Update complete: $(date)"
+if [[ "$STOPPING" == true ]]; then
+    log_warn "Stopped early: $(date)"
+else
+    log_success "Update complete: $(date)"
+fi
 log_info "Results: $SUCCESS succeeded, $FAILED failed, $SKIPPED skipped"
 
-[[ "$FAILED" -eq 0 ]]
+[[ "$FAILED" -eq 0 && "$STOPPING" == false ]]

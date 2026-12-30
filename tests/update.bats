@@ -15,7 +15,7 @@ setup() {
     : > "$MOCK_PCT_CALL_LOG"
 
     unset MOCK_PCT_LIST MOCK_PCT_PKGMGR MOCK_PCT_FAIL_START MOCK_PCT_FAIL_UPDATE MOCK_PCT_FAIL_UPGRADE MOCK_PCT_FAIL_AUTOREMOVE
-    unset MOCK_PCT_FAIL_FIRST_TRY MOCK_PCT_TEMPLATES MOCK_PCT_NO_SNAPSHOT MOCK_PCT_FAIL_SNAPSHOT MOCK_PCT_SNAPSHOTS MOCK_PCT_FAIL_LIST
+    unset MOCK_PCT_UP_TO_DATE MOCK_PCT_SLOW_UPGRADE MOCK_PCT_FAIL_FIRST_TRY MOCK_PCT_TEMPLATES MOCK_PCT_NO_SNAPSHOT MOCK_PCT_FAIL_SNAPSHOT MOCK_PCT_SNAPSHOTS MOCK_PCT_FAIL_LIST
     unset LXC_UPDATE_SNAPSHOT_KEEP
 
     # --schedule must never touch the real systemd or crontab
@@ -80,7 +80,7 @@ teardown() {
 
     run "$SCRIPT"
     [ "$status" -eq 1 ]
-    [[ "$output" == *"Failed package update on 102 (apt)"* ]]
+    [[ "$output" == *"Failed to check for updates on 102 (apt)"* ]]
     [[ "$output" == *"0 succeeded, 1 failed, 0 skipped"* ]]
     grep -q "^pct shutdown 102 " "$MOCK_PCT_CALL_LOG"
 }
@@ -176,7 +176,7 @@ teardown() {
 
     run "$SCRIPT"
     [ "$status" -eq 1 ]
-    [[ "$output" == *"Failed package update on 203 (yum)"* ]]
+    [[ "$output" == *"Failed to check for updates on 203 (yum)"* ]]
     [[ "$output" == *"0 succeeded, 1 failed, 0 skipped"* ]]
     grep -q "^pct shutdown 203 " "$MOCK_PCT_CALL_LOG"
 }
@@ -234,7 +234,7 @@ teardown() {
 
     run "$SCRIPT"
     [ "$status" -eq 1 ]
-    [[ "$output" == *"Failed package update on 100 (apt)"* ]]
+    [[ "$output" == *"Failed to check for updates on 100 (apt)"* ]]
 }
 
 @test "templates are skipped, not started" {
@@ -254,7 +254,7 @@ teardown() {
     run "$SCRIPT"
     [ "$status" -eq 0 ]
     snap=$(grep -n "^pct snapshot 100 lxc-update-" "$MOCK_PCT_CALL_LOG" | cut -d: -f1)
-    update=$(grep -n "apt-get update" "$MOCK_PCT_CALL_LOG" | cut -d: -f1)
+    update=$(grep -n "force-confold upgrade" "$MOCK_PCT_CALL_LOG" | cut -d: -f1)
     [ "$snap" -lt "$update" ]
 }
 
@@ -284,7 +284,7 @@ teardown() {
     run "$SCRIPT"
     [ "$status" -eq 1 ]
     [[ "$output" == *"so it was not updated"* ]]
-    never_called "DEBIAN_FRONTEND"
+    never_called "force-confold"
     grep -q "^pct shutdown 101 " "$MOCK_PCT_CALL_LOG"
 }
 
@@ -456,4 +456,72 @@ teardown() {
     run "$SCRIPT" --schedule
     [ "$status" -eq 1 ]
     [[ "$output" == *"Could not turn on"* ]]
+}
+
+@test "no snapshot and no upgrade when there is nothing to update" {
+    export MOCK_PCT_LIST="100:running 200:running 201:running"
+    export MOCK_PCT_PKGMGR="200:dnf 201:yum"
+    export MOCK_PCT_UP_TO_DATE="100 200 201"
+
+    run "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Container 100 is already up to date (apt)"* ]]
+    [[ "$output" == *"Container 200 is already up to date (dnf)"* ]]
+    [[ "$output" == *"Container 201 is already up to date (yum)"* ]]
+    never_called "^pct snapshot"
+    never_called "autoremove"
+}
+
+@test "no snapshot when looking for updates fails" {
+    export MOCK_PCT_LIST="100:running"
+    export MOCK_PCT_FAIL_UPDATE="100"
+
+    run "$SCRIPT"
+    [ "$status" -eq 1 ]
+    never_called "^pct snapshot"
+}
+
+@test "a stopped container without updates is shut down again" {
+    export MOCK_PCT_LIST="101:stopped"
+    export MOCK_PCT_UP_TO_DATE="101"
+
+    run "$SCRIPT"
+    [ "$status" -eq 0 ]
+    grep -q "^pct shutdown 101 " "$MOCK_PCT_CALL_LOG"
+}
+
+# Starts the script in the background and sends it a signal mid-upgrade
+signal_during_upgrade() {
+    "$SCRIPT" > "$TEST_TMPDIR/out" 2>&1 3>&- &
+    local pid=$!
+    for _ in $(seq 100); do
+        grep -q "force-confold upgrade" "$MOCK_PCT_CALL_LOG" && break
+        sleep 0.1
+    done
+    kill -"$1" "$pid"
+    status=0
+    wait "$pid" || status=$?
+}
+
+@test "closing the shell doesn't cut the run off" {
+    export MOCK_PCT_LIST="101:stopped 102:stopped"
+    export MOCK_PCT_SLOW_UPGRADE="101"
+
+    signal_during_upgrade HUP
+    [ "$status" -eq 0 ]
+    grep -q "^pct shutdown 101 " "$MOCK_PCT_CALL_LOG"
+    grep -q "^pct shutdown 102 " "$MOCK_PCT_CALL_LOG"
+    grep -q "2 succeeded" "$LXC_UPDATE_LOGDIR"/*.log
+}
+
+@test "a stop request finishes the container at hand, then ends the run" {
+    export MOCK_PCT_LIST="101:stopped 102:stopped"
+    export MOCK_PCT_SLOW_UPGRADE="101"
+
+    signal_during_upgrade TERM
+    [ "$status" -eq 1 ]
+    grep -q "Stopping after this container" "$TEST_TMPDIR/out"
+    grep -q "^pct shutdown 101 " "$MOCK_PCT_CALL_LOG"
+    never_called "^pct start 102"
+    grep -q "Stopped early" "$TEST_TMPDIR/out"
 }

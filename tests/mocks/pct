@@ -9,7 +9,9 @@
 #                             `command -v` should report as present for each
 #                             CTID. Defaults to apt-get for any CTID not listed.
 #   MOCK_PCT_FAIL_START       CTIDs that should never become ready (e.g. "102")
-#   MOCK_PCT_FAIL_UPDATE      CTIDs where apt `update` / yum `update` should fail
+#   MOCK_PCT_UP_TO_DATE       CTIDs that have no updates available
+#   MOCK_PCT_SLOW_UPGRADE     CTIDs where the upgrade takes two seconds
+#   MOCK_PCT_FAIL_UPDATE      CTIDs where looking for updates / yum `update` fails
 #   MOCK_PCT_FAIL_UPGRADE     CTIDs where apt/dnf `upgrade` should fail
 #   MOCK_PCT_FAIL_AUTOREMOVE  CTIDs where `autoremove` should fail
 #   MOCK_PCT_FAIL_FIRST_TRY   CTIDs where only the first update fails, like a
@@ -138,6 +140,13 @@ case "$cmd" in
             exit 100
         fi
 
+        # Looking for updates: exit code 100 means there are some
+        if [[ "$*" == *"check-update"* || "$*" == *"apt-get -s upgrade"* ]]; then
+            contains "$ctid" "${MOCK_PCT_FAIL_UPDATE:-}" && exit 1
+            contains "$ctid" "${MOCK_PCT_UP_TO_DATE:-}" && exit 0
+            exit 100
+        fi
+
         # Remaining args look like: env DEBIAN_FRONTEND=noninteractive apt-get <subcmd> ...
         # or, for dnf/yum: dnf|yum <subcmd> ...
         for arg in "$@"; do
@@ -147,6 +156,7 @@ case "$cmd" in
                     exit 0
                     ;;
                 upgrade)
+                    contains "$ctid" "${MOCK_PCT_SLOW_UPGRADE:-}" && sleep 2
                     contains "$ctid" "${MOCK_PCT_FAIL_UPGRADE:-}" && exit 1
                     exit 0
                     ;;
