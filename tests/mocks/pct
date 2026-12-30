@@ -11,6 +11,12 @@
 #   MOCK_PCT_FAIL_UPDATE      CTIDs where apt `update` / yum `update` should fail
 #   MOCK_PCT_FAIL_UPGRADE     CTIDs where apt/dnf `upgrade` should fail
 #   MOCK_PCT_FAIL_AUTOREMOVE  CTIDs where `autoremove` should fail
+#   MOCK_PCT_FAIL_FIRST_TRY   CTIDs where only the first update fails, like a
+#                             container that has no network yet
+#   MOCK_PCT_TEMPLATES        CTIDs that are templates
+#   MOCK_PCT_NO_SNAPSHOT      CTIDs whose storage can't do snapshots
+#   MOCK_PCT_FAIL_SNAPSHOT    CTIDs where taking a snapshot fails
+#   MOCK_PCT_SNAPSHOTS        snapshot names that every container already has
 #   MOCK_PCT_CALL_LOG         file every invocation is appended to, for assertions
 
 CALL_LOG="${MOCK_PCT_CALL_LOG:-/dev/null}"
@@ -53,6 +59,7 @@ case "$cmd" in
             e_ctid="${entry%%:*}"
             e_status="${entry##*:}"
             if [[ "$e_ctid" == "$ctid" ]]; then
+                [[ -e "$CALL_LOG.started-$ctid" ]] && e_status="running"
                 echo "status: $e_status"
                 found=1
                 break
@@ -61,9 +68,38 @@ case "$cmd" in
         [[ "$found" -eq 1 ]] || { echo "status: unknown"; exit 1; }
         ;;
     start)
+        contains "$1" "${MOCK_PCT_FAIL_START:-}" || touch "$CALL_LOG.started-$1"
         exit 0
         ;;
-    stop)
+    shutdown)
+        exit 0
+        ;;
+    config)
+        echo "hostname: ct-$1"
+        contains "$1" "${MOCK_PCT_TEMPLATES:-}" && echo "template: 1"
+        exit 0
+        ;;
+    snapshot)
+        if contains "$1" "${MOCK_PCT_NO_SNAPSHOT:-}"; then
+            echo "snapshot feature is not available" >&2
+            exit 255
+        fi
+        if contains "$1" "${MOCK_PCT_FAIL_SNAPSHOT:-}"; then
+            echo "lvcreate snapshot error: no space left" >&2
+            exit 5
+        fi
+        echo "$2" >> "$CALL_LOG.snapshots-$1"
+        ;;
+    listsnapshot)
+        # Same layout as the real one: each snapshot indented below its parent
+        indent=""
+        for name in ${MOCK_PCT_SNAPSHOTS:-} $(cat "$CALL_LOG.snapshots-$1" 2>/dev/null); do
+            printf '%s %-28s %-23s %s\n' "$indent\`->" "$name" "2026-01-01 00:00:00" "Before package updates"
+            indent+=" "
+        done
+        printf '%s %-28s %-23s %s\n' "$indent\`->" "current" "" "You are here!"
+        ;;
+    delsnapshot)
         exit 0
         ;;
     exec)
@@ -75,13 +111,25 @@ case "$cmd" in
             exit 0
         fi
 
-        # Package manager detection: `command -v dnf` / `command -v yum` /
-        # `command -v apt-get` - succeed only for the one mapped to this CTID.
-        if [[ "${1:-}" == "command" && "${2:-}" == "-v" ]]; then
-            queried="${3:-}"
+        # The real `pct exec` runs a program directly, without a shell, and
+        # Debian/Ubuntu have no program called `command`.
+        if [[ "${1:-}" == "command" ]]; then
+            echo 'lxc-attach: Failed to exec "command"' >&2
+            exit 127
+        fi
+
+        # Package manager detection: `sh -c "command -v dnf"` and so on -
+        # succeeds only for the one mapped to this CTID.
+        if [[ "${1:-}" == "sh" && "${2:-}" == "-c" && "${3:-}" == "command -v "* ]]; then
+            queried="${3#command -v }"
             actual="$(pkgmgr_for_ctid "$ctid")"
             [[ "$queried" == "$actual" ]] && exit 0
             exit 1
+        fi
+
+        if contains "$ctid" "${MOCK_PCT_FAIL_FIRST_TRY:-}" && [[ ! -e "$CALL_LOG.tried-$ctid" ]]; then
+            touch "$CALL_LOG.tried-$ctid"
+            exit 100
         fi
 
         # Remaining args look like: env DEBIAN_FRONTEND=noninteractive apt-get <subcmd> ...
