@@ -5,7 +5,9 @@ A bash script for automating package updates across all LXC containers on a Prox
 ## Features
 
 - Automatically updates all LXC containers, auto-detecting `apt`, `dnf`, or `yum` per container at runtime
-- Handles stopped containers (starts them, updates, then stops)
+- Takes a snapshot before each update, where the storage supports it
+- Handles stopped containers (starts them, updates, then shuts them down cleanly)
+- Skips templates
 - Prevents concurrent runs with `flock`-based locking
 - Pre-flight internet connectivity check
 - External exclude list configuration file
@@ -64,12 +66,26 @@ lxc-update
 |------|-------------|
 | `-c, --container <CTID>` | Update only this container. Repeatable or comma-separated (`-c 100,105`). Bypasses the exclude list, since an explicit target is an explicit request. |
 | `-n, --dry-run` | Show what would happen without starting/stopping containers or updating packages. |
+| `--no-snapshot` | Don't take a snapshot before updating. |
 | `-h, --help` | Show the help message. |
 
 ```bash
 lxc-update --dry-run          # preview a full run
 lxc-update -c 105              # update just container 105, even if it's on the exclude list
 ```
+
+### Undoing an Update
+
+Before updating a container, the script takes a snapshot named `lxc-update-<date>-<time>` and keeps the two newest per container. It never touches snapshots you made yourself.
+
+```bash
+pct listsnapshot 105                              # find the snapshot
+pct rollback 105 lxc-update-20260128-030000       # go back to it
+```
+
+A rollback returns the **whole container** to that moment, so any data written since is lost. On ZFS you can only roll back to the newest snapshot.
+
+Containers on storage without snapshot support, or with a bind mount, are updated without one and the output says so. If a snapshot should have worked but failed, for example because the storage is full, the container isn't updated and counts as failed. Snapshots grow as the container changes, so watch free space on thin-provisioned storage.
 
 ### Scheduled Updates (Cron)
 
@@ -112,6 +128,9 @@ Every path is overridable via environment variable, mainly useful for testing wi
 | `EXCLUDE_FILE` | `LXC_UPDATE_EXCLUDE_FILE` | `/etc/lxc-update/exclude.list` | Exclude list file |
 | `LOG_RETENTION_DAYS` | `LXC_UPDATE_LOG_RETENTION_DAYS` | `30` | Days to keep log files |
 | `CONTAINER_TIMEOUT` | `LXC_UPDATE_CONTAINER_TIMEOUT` | `600` | Seconds allowed per package manager step before a container is treated as hung |
+| `SHUTDOWN_TIMEOUT` | `LXC_UPDATE_SHUTDOWN_TIMEOUT` | `60` | Seconds to wait for a clean shutdown before forcing it |
+| `RETRY_DELAY` | `LXC_UPDATE_RETRY_DELAY` | `10` | Seconds between tries when a just-started container has no network yet |
+| `SNAPSHOT_KEEP` | `LXC_UPDATE_SNAPSHOT_KEEP` | `2` | Snapshots to keep per container (`0` = don't take any) |
 
 ## How It Works
 
@@ -121,13 +140,14 @@ Every path is overridable via environment variable, mainly useful for testing wi
 4. Verifies internet connectivity via ping to `8.8.8.8`
 5. Retrieves list of all containers using `pct list`
 6. For each container:
-   - Skips if in exclude list
+   - Skips if in exclude list or a template
    - Starts container if stopped (remembers original state)
    - Waits for container to be ready (up to 10 seconds)
-   - Detects the package manager present (checks for `dnf`, then `yum`, then `apt-get`, via `command -v` inside the container — not inferred from an OS name, so it stays correct even if a container's OS changes)
+   - Detects the package manager present (checks for `dnf`, then `yum`, then `apt-get`, via `sh -c 'command -v …'` inside the container — not inferred from an OS name, so it stays correct even if a container's OS changes)
+   - Takes a snapshot and removes its own older ones
    - Updates packages using whichever manager was detected, each step bounded by a timeout so one hung container can't block the rest of the run:
-     - **apt**: `apt-get update`, `upgrade -y`, `autoremove -y`, noninteractively (`DEBIAN_FRONTEND=noninteractive`, existing conffiles kept on conflict)
-     - **dnf**: `dnf upgrade -y` (refreshes metadata and upgrades in one step), `dnf autoremove -y`
+     - **apt**: `apt-get update`, `upgrade -y`, `autoremove -y`, noninteractively (`DEBIAN_FRONTEND=noninteractive`, existing conffiles kept on conflict). A repository that can't be reached counts as a failure
+     - **dnf**: `dnf upgrade --refresh -y` (refreshes metadata and upgrades in one step), `dnf autoremove -y`
      - **yum**: `yum update -y`, `yum autoremove -y`
    - If no supported package manager is found, the container is counted as failed
    - Restores original stopped state if applicable, including when the container fails to start or has no supported package manager
@@ -160,7 +180,7 @@ Results: 2 succeeded, 0 failed, 1 skipped
 
 This repo includes a `Jenkinsfile` that lints the script and runs a test suite against a mocked `pct` command — no real Proxmox host or containers involved, so it's safe to run on any Jenkins worker with `shellcheck` and [Bats](https://github.com/bats-core/bats-core) installed.
 
-Pipeline stages: **Lint** (`bash -n` + `shellcheck` on both scripts) → **Test** (`bats tests/`, exercising exclude-list handling, stopped/running state restoration, apt/dnf/yum detection and failure paths, and unsupported-package-manager handling, all against `tests/mocks/pct`, a fake `pct` command scripted via environment variables).
+Pipeline stages: **Lint** (`bash -n` + `shellcheck` on both scripts) → **Test** (`bats tests/`, exercising exclude-list handling, snapshots, templates, stopped/running state restoration, apt/dnf/yum detection and failure paths, and unsupported-package-manager handling, all against `tests/mocks/pct`, a fake `pct` command scripted via environment variables).
 
 Real end-to-end testing against actual LXC containers would require a Jenkins agent with `pct` access on the Proxmox host itself, which is a much bigger privilege grant than this pipeline needs — the mocked test suite is the intended way to validate logic changes.
 

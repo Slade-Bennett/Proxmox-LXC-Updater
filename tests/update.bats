@@ -11,12 +11,24 @@ setup() {
     export LXC_UPDATE_LOCKFILE="$TEST_TMPDIR/lock"
     export LXC_UPDATE_EXCLUDE_FILE="$TEST_TMPDIR/exclude.list"
     export MOCK_PCT_CALL_LOG="$TEST_TMPDIR/pct-calls.log"
+    export LXC_UPDATE_RETRY_DELAY=0
     : > "$MOCK_PCT_CALL_LOG"
 
     unset MOCK_PCT_LIST MOCK_PCT_PKGMGR MOCK_PCT_FAIL_START MOCK_PCT_FAIL_UPDATE MOCK_PCT_FAIL_UPGRADE MOCK_PCT_FAIL_AUTOREMOVE
+    unset MOCK_PCT_FAIL_FIRST_TRY MOCK_PCT_TEMPLATES MOCK_PCT_NO_SNAPSHOT MOCK_PCT_FAIL_SNAPSHOT MOCK_PCT_SNAPSHOTS
+    unset LXC_UPDATE_SNAPSHOT_KEEP
 
     export PATH="$BATS_TEST_DIRNAME/mocks:$PATH"
     SCRIPT="$BATS_TEST_DIRNAME/../update.sh"
+}
+
+# Bats ignores a failing `! grep` unless it's the last line of a test, so
+# "this must not have been called" goes through here instead.
+never_called() {
+    if grep -qE "$1" "$MOCK_PCT_CALL_LOG"; then
+        echo "should not have been called: $(grep -E "$1" "$MOCK_PCT_CALL_LOG")"
+        return 1
+    fi
 }
 
 teardown() {
@@ -48,7 +60,7 @@ teardown() {
     run "$SCRIPT"
     [ "$status" -eq 0 ]
     grep -q "^pct start 101$" "$MOCK_PCT_CALL_LOG"
-    grep -q "^pct stop 101$" "$MOCK_PCT_CALL_LOG"
+    grep -q "^pct shutdown 101 " "$MOCK_PCT_CALL_LOG"
 }
 
 @test "failed apt-get update restores stopped state and is counted as failed" {
@@ -59,17 +71,17 @@ teardown() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"Failed package update on 102 (apt)"* ]]
     [[ "$output" == *"0 succeeded, 1 failed, 0 skipped"* ]]
-    grep -q "^pct stop 102$" "$MOCK_PCT_CALL_LOG"
+    grep -q "^pct shutdown 102 " "$MOCK_PCT_CALL_LOG"
 }
 
-@test "container that never becomes ready is stopped again and counted as failed" {
+@test "container that never becomes ready is counted as failed" {
     export MOCK_PCT_LIST="103:stopped"
     export MOCK_PCT_FAIL_START="103"
 
     run "$SCRIPT"
     [ "$status" -eq 1 ]
     [[ "$output" == *"Container 103 failed to start"* ]]
-    grep -q "^pct stop 103$" "$MOCK_PCT_CALL_LOG"
+    never_called "^pct exec 103 -- env"
 }
 
 @test "failed autoremove logs a warning but still counts as succeeded" {
@@ -89,8 +101,9 @@ teardown() {
     run "$SCRIPT" --dry-run
     [ "$status" -eq 0 ]
     [[ "$output" == *"Dry run"* ]]
-    ! grep -q "^pct exec" "$MOCK_PCT_CALL_LOG"
-    ! grep -q "^pct start" "$MOCK_PCT_CALL_LOG"
+    never_called "^pct exec"
+    never_called "^pct start"
+    never_called "^pct snapshot"
 }
 
 @test "-c/--container targets a specific container and ignores the exclude list" {
@@ -142,7 +155,7 @@ teardown() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"Failed package upgrade on 202 (dnf)"* ]]
     [[ "$output" == *"0 succeeded, 1 failed, 0 skipped"* ]]
-    grep -q "^pct stop 202$" "$MOCK_PCT_CALL_LOG"
+    grep -q "^pct shutdown 202 " "$MOCK_PCT_CALL_LOG"
 }
 
 @test "failed yum update restores stopped state and is counted as failed" {
@@ -154,7 +167,7 @@ teardown() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"Failed package update on 203 (yum)"* ]]
     [[ "$output" == *"0 succeeded, 1 failed, 0 skipped"* ]]
-    grep -q "^pct stop 203$" "$MOCK_PCT_CALL_LOG"
+    grep -q "^pct shutdown 203 " "$MOCK_PCT_CALL_LOG"
 }
 
 @test "failed dnf autoremove logs a warning but still counts as succeeded" {
@@ -177,4 +190,114 @@ teardown() {
     [ "$status" -eq 1 ]
     [[ "$output" == *"Could not detect a supported package manager on 205"* ]]
     [[ "$output" == *"0 succeeded, 1 failed, 0 skipped"* ]]
+}
+
+@test "looks for package managers through a shell, since pct exec has none" {
+    export MOCK_PCT_LIST="100:running"
+
+    run "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Finished container 100 (apt)"* ]]
+    grep -q "^pct exec 100 -- sh -c command -v apt-get$" "$MOCK_PCT_CALL_LOG"
+}
+
+@test "asks apt to fail when its servers can't be reached" {
+    export MOCK_PCT_LIST="100:running"
+
+    run "$SCRIPT"
+    grep -q "apt-get update .*APT::Update::Error-Mode=any" "$MOCK_PCT_CALL_LOG"
+}
+
+@test "a just-started container gets another try while its network comes up" {
+    export MOCK_PCT_LIST="101:stopped"
+    export MOCK_PCT_FAIL_FIRST_TRY="101"
+
+    run "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Finished container 101"* ]]
+}
+
+@test "a container that was already running gets one try" {
+    export MOCK_PCT_LIST="100:running"
+    export MOCK_PCT_FAIL_FIRST_TRY="100"
+
+    run "$SCRIPT"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Failed package update on 100 (apt)"* ]]
+}
+
+@test "templates are skipped, not started" {
+    export MOCK_PCT_LIST="100:running 900:stopped"
+    export MOCK_PCT_TEMPLATES="900"
+
+    run "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Skipping container 900 (template)"* ]]
+    [[ "$output" == *"1 succeeded, 0 failed, 1 skipped"* ]]
+    never_called "^pct start 900"
+}
+
+@test "takes a snapshot before the update" {
+    export MOCK_PCT_LIST="100:running"
+
+    run "$SCRIPT"
+    [ "$status" -eq 0 ]
+    snap=$(grep -n "^pct snapshot 100 lxc-update-" "$MOCK_PCT_CALL_LOG" | cut -d: -f1)
+    update=$(grep -n "apt-get update" "$MOCK_PCT_CALL_LOG" | cut -d: -f1)
+    [ "$snap" -lt "$update" ]
+}
+
+@test "removes only its own oldest snapshots" {
+    export MOCK_PCT_LIST="100:running"
+    export MOCK_PCT_SNAPSHOTS="my-snapshot lxc-update-20260101-030000 lxc-update-20260108-030000"
+
+    run "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [ "$(grep "^pct delsnapshot" "$MOCK_PCT_CALL_LOG")" = "pct delsnapshot 100 lxc-update-20260101-030000" ]
+}
+
+@test "still updates when the storage can't do snapshots" {
+    export MOCK_PCT_LIST="100:running"
+    export MOCK_PCT_NO_SNAPSHOT="100"
+
+    run "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"No snapshot of 100"* ]]
+    [[ "$output" == *"Finished container 100"* ]]
+}
+
+@test "does not update when a snapshot should have worked but failed" {
+    export MOCK_PCT_LIST="101:stopped"
+    export MOCK_PCT_FAIL_SNAPSHOT="101"
+
+    run "$SCRIPT"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"so it was not updated"* ]]
+    never_called "DEBIAN_FRONTEND"
+    grep -q "^pct shutdown 101 " "$MOCK_PCT_CALL_LOG"
+}
+
+@test "--no-snapshot takes and removes no snapshots" {
+    export MOCK_PCT_LIST="100:running"
+    export MOCK_PCT_SNAPSHOTS="lxc-update-20260101-030000 lxc-update-20260108-030000 lxc-update-20260115-030000"
+
+    run "$SCRIPT" --no-snapshot
+    [ "$status" -eq 0 ]
+    never_called "^pct (del)?snapshot"
+}
+
+@test "bad options are refused before anything runs" {
+    for args in "-c" "-c abc" "--nonsense"; do
+        # shellcheck disable=SC2086
+        run "$SCRIPT" $args
+        [ "$status" -eq 2 ]
+    done
+    [ ! -s "$MOCK_PCT_CALL_LOG" ]
+}
+
+@test "the log file has no color codes" {
+    export MOCK_PCT_LIST="100:running"
+
+    run "$SCRIPT"
+    ! grep -q $'\033' "$LXC_UPDATE_LOGDIR"/*.log
 }
