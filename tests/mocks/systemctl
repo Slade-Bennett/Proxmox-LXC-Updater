@@ -1,0 +1,27 @@
+#!/bin/bash
+# Fake `systemctl` for testing --schedule. Remembers only whether the timer is
+# running, and logs every call.
+#   MOCK_SYSTEMCTL_DIR    where it keeps its state and call log
+#   MOCK_SYSTEMCTL_FAIL   set to a subcommand (e.g. "enable") to make it fail
+
+echo "systemctl $*" >> "$MOCK_SYSTEMCTL_DIR/calls"
+[[ "${MOCK_SYSTEMCTL_FAIL:-}" == "$1" ]] && exit 1
+
+case "$1" in
+    is-active)
+        [[ -e "$MOCK_SYSTEMCTL_DIR/active" ]]
+        ;;
+    start)
+        touch "$MOCK_SYSTEMCTL_DIR/active"
+        ;;
+    stop|disable)
+        rm -f "$MOCK_SYSTEMCTL_DIR/active"
+        ;;
+    show)
+        case "$*" in
+            *NextElapse*) echo "Sun 2027-01-03 03:00:00 CST" ;;
+            *Result*) echo "success" ;;
+            *) echo "" ;;
+        esac
+        ;;
+esac

@@ -8,7 +8,7 @@
 
 set -uo pipefail
 
-VERSION="2.1"
+VERSION="2.2"
 
 # cron only searches /usr/bin and /bin, but Proxmox keeps pct in /usr/sbin
 export PATH="$PATH:/usr/sbin:/sbin"
@@ -27,6 +27,12 @@ RETRY_DELAY="${LXC_UPDATE_RETRY_DELAY:-10}"              # seconds between tries
 SNAPSHOT_KEEP="${LXC_UPDATE_SNAPSHOT_KEEP:-2}"           # snapshots to keep per container, 0 = don't take any
 
 SNAPSHOT_PREFIX="lxc-update"
+
+# Used by --schedule. Overridable for the tests only.
+UNIT="lxc-update"
+UNIT_DIR="${LXC_UPDATE_UNIT_DIR:-/etc/systemd/system}"
+STAMP_DIR="${LXC_UPDATE_STAMP_DIR:-/var/lib/systemd/timers}"
+INSTALL_PATH="${LXC_UPDATE_INSTALL_PATH:-/usr/bin/lxc-update}"
 
 # -----------------------------------------------------------------------------
 # Colors
@@ -58,6 +64,10 @@ usage() {
     echo "  -n, --dry-run           Show what would happen without starting/stopping containers"
     echo "                          or updating packages."
     echo "      --no-snapshot       Don't take a snapshot before updating."
+    echo "      --schedule [WHEN]   Run automatically. WHEN is weekly (Sunday 3:00 AM, the default),"
+    echo "                          daily (3:00 AM), or a systemd time such as \"Sat 22:00\"."
+    echo "      --schedule status   Show the schedule and the next run."
+    echo "      --schedule off      Stop running automatically."
     echo "  -V, --version           Show the version."
     echo "  -h, --help              Show this help message."
     echo ""
@@ -82,6 +92,116 @@ usage_error() {
     exit 2
 }
 
+# -----------------------------------------------------------------------------
+# Schedule (a systemd timer)
+# -----------------------------------------------------------------------------
+
+schedule_error() {
+    echo "Error: $1" >&2
+    exit 1
+}
+
+# Active cron lines that already run this script
+cron_lines() {
+    {
+        crontab -l 2>/dev/null
+        cat /etc/crontab /etc/cron.d/* 2>/dev/null
+    } | grep -v '^[[:space:]]*#' | grep 'lxc-update'
+}
+
+schedule_status() {
+    local calendar next last result
+    if ! systemctl is-active --quiet "$UNIT.timer"; then
+        echo "Schedule: off"
+        if [[ -n "$(cron_lines)" ]]; then
+            echo "Cron runs it instead:"
+            cron_lines | sed 's/^/  /'
+        fi
+        return
+    fi
+    calendar=$(sed -n 's/^OnCalendar=//p' "$UNIT_DIR/$UNIT.timer" 2>/dev/null)
+    next=$(systemctl show "$UNIT.timer" -p NextElapseUSecRealtime --value)
+    last=$(systemctl show "$UNIT.service" -p ExecMainExitTimestamp --value)
+    result=$(systemctl show "$UNIT.service" -p Result --value)
+    echo "Schedule: on ($calendar)"
+    echo "Next run: ${next:-unknown}"
+    if [[ -z "$last" || "$last" == "n/a" ]]; then
+        echo "Last run: none since the host started"
+    elif [[ "$result" == "success" ]]; then
+        echo "Last run: $last, succeeded"
+    else
+        echo "Last run: $last, failed (see $LOGDIR)"
+    fi
+}
+
+schedule_off() {
+    if [[ ! -e "$UNIT_DIR/$UNIT.timer" ]]; then
+        echo "It was not scheduled."
+        return
+    fi
+    [[ -w "$UNIT_DIR" ]] || schedule_error "Can't write to $UNIT_DIR - run this as root."
+    systemctl disable --now --quiet "$UNIT.timer" || schedule_error "Could not turn off $UNIT.timer"
+    rm -f "$UNIT_DIR/$UNIT.timer" "$UNIT_DIR/$UNIT.service"
+    systemctl daemon-reload
+    echo "Schedule turned off. An update that is already running will finish."
+}
+
+schedule_on() {
+    local calendar=$1
+    case "$calendar" in
+        weekly) calendar="Sun 03:00" ;;
+        daily)  calendar="03:00" ;;
+        *)
+            systemd-analyze calendar "$calendar" &>/dev/null ||
+                usage_error "--schedule doesn't understand \"$calendar\". Use weekly, daily, off, status, or a time such as \"Sat 22:00\""
+            ;;
+    esac
+
+    [[ -x "$INSTALL_PATH" ]] || schedule_error "Install the script as $INSTALL_PATH first (see the README)."
+    [[ -w "$UNIT_DIR" ]] || schedule_error "Can't write to $UNIT_DIR - run this as root."
+    if [[ -n "$(cron_lines)" ]]; then
+        echo "Error: Cron already runs lxc-update, so containers would be updated twice:" >&2
+        cron_lines | sed 's/^/  /' >&2
+        schedule_error "Remove that line first, with crontab -e or from /etc/cron.d, then run this again."
+    fi
+
+    # After=pve-guests: a run that was missed while the host was off happens
+    # right after boot. It has to wait until Proxmox has started the containers,
+    # or it would take them for stopped ones and shut them down when done.
+    cat > "$UNIT_DIR/$UNIT.service" <<EOF || schedule_error "Could not write $UNIT_DIR/$UNIT.service"
+[Unit]
+Description=Update packages in all LXC containers
+Wants=network-online.target
+After=network-online.target pve-guests.service
+
+[Service]
+Type=oneshot
+ExecStart=$INSTALL_PATH
+EOF
+    cat > "$UNIT_DIR/$UNIT.timer" <<EOF || schedule_error "Could not write $UNIT_DIR/$UNIT.timer"
+[Unit]
+Description=Schedule for updating LXC containers
+
+[Timer]
+OnCalendar=$calendar
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    # systemd remembers the last run in this file. Without a fresh one, changing
+    # the schedule could count as a missed run and start updating immediately.
+    systemctl stop "$UNIT.timer" &>/dev/null
+    mkdir -p "$STAMP_DIR" && touch "$STAMP_DIR/stamp-$UNIT.timer"
+
+    if ! systemctl daemon-reload || ! systemctl enable --quiet "$UNIT.timer" || ! systemctl start "$UNIT.timer"; then
+        schedule_error "Could not turn on $UNIT.timer"
+    fi
+    schedule_status
+}
+
+ARG_COUNT=$#
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -c|--container)
@@ -97,6 +217,18 @@ while [[ $# -gt 0 ]]; do
         --no-snapshot)
             SNAPSHOT_KEEP=0
             shift
+            ;;
+        --schedule)
+            [[ "$ARG_COUNT" -le 2 && $# -eq "$ARG_COUNT" && "${2:-}" != -* ]] ||
+                usage_error "--schedule can't be combined with other options"
+            command -v systemctl &>/dev/null || schedule_error "Can't find systemctl - scheduling needs systemd."
+            case "${2-weekly}" in
+                off)    schedule_off ;;
+                status) schedule_status ;;
+                "")     usage_error "--schedule needs a time" ;;
+                *)      schedule_on "${2-weekly}" ;;
+            esac
+            exit 0
             ;;
         -V|--version)
             echo "lxc-update $VERSION"

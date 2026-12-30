@@ -1,0 +1,3 @@
+#!/bin/bash
+# Fake `systemd-analyze calendar`: accepts anything that has a time in it.
+[[ "$1" == "calendar" && "$2" =~ [0-9]:[0-9][0-9] ]]

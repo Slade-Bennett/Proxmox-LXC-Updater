@@ -1,0 +1,4 @@
+#!/bin/bash
+# Fake `crontab -l`: prints MOCK_CRONTAB, or fails like the real one when empty.
+[[ -n "${MOCK_CRONTAB:-}" ]] || { echo "no crontab for root" >&2; exit 1; }
+echo "$MOCK_CRONTAB"
