@@ -4,6 +4,7 @@
 # tests in tests/update.bats:
 #
 #   MOCK_PCT_LIST             "100:running 101:stopped 105:running"
+#   MOCK_PCT_FAIL_LIST        set to anything to make `pct list` fail
 #   MOCK_PCT_PKGMGR           "100:apt-get 105:dnf 110:yum" - which binary
 #                             `command -v` should report as present for each
 #                             CTID. Defaults to apt-get for any CTID not listed.
@@ -21,6 +22,7 @@
 
 CALL_LOG="${MOCK_PCT_CALL_LOG:-/dev/null}"
 echo "pct $*" >> "$CALL_LOG"
+[[ "$CALL_LOG" == /dev/null ]] || echo "$PATH" > "$CALL_LOG.path"
 
 contains() {
     # contains <ctid> <space-separated list>
@@ -45,6 +47,10 @@ cmd="$1"; shift || true
 
 case "$cmd" in
     list)
+        if [[ -n "${MOCK_PCT_FAIL_LIST:-}" ]]; then
+            echo "ipcc_send_rec failed: Connection refused" >&2
+            exit 111
+        fi
         echo "VMID       Status     Lock         Name"
         for entry in $MOCK_PCT_LIST; do
             ctid="${entry%%:*}"

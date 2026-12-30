@@ -15,7 +15,7 @@ setup() {
     : > "$MOCK_PCT_CALL_LOG"
 
     unset MOCK_PCT_LIST MOCK_PCT_PKGMGR MOCK_PCT_FAIL_START MOCK_PCT_FAIL_UPDATE MOCK_PCT_FAIL_UPGRADE MOCK_PCT_FAIL_AUTOREMOVE
-    unset MOCK_PCT_FAIL_FIRST_TRY MOCK_PCT_TEMPLATES MOCK_PCT_NO_SNAPSHOT MOCK_PCT_FAIL_SNAPSHOT MOCK_PCT_SNAPSHOTS
+    unset MOCK_PCT_FAIL_FIRST_TRY MOCK_PCT_TEMPLATES MOCK_PCT_NO_SNAPSHOT MOCK_PCT_FAIL_SNAPSHOT MOCK_PCT_SNAPSHOTS MOCK_PCT_FAIL_LIST
     unset LXC_UPDATE_SNAPSHOT_KEEP
 
     export PATH="$BATS_TEST_DIRNAME/mocks:$PATH"
@@ -300,4 +300,45 @@ teardown() {
 
     run "$SCRIPT"
     ! grep -q $'\033' "$LXC_UPDATE_LOGDIR"/*.log
+}
+
+@test "finds pct in /usr/sbin when cron doesn't search there" {
+    export MOCK_PCT_LIST="100:running"
+
+    PATH="$BATS_TEST_DIRNAME/mocks:/usr/bin:/bin" run "$SCRIPT"
+    [ "$status" -eq 0 ]
+    grep -q ":/usr/sbin" "$MOCK_PCT_CALL_LOG.path"
+}
+
+@test "fails when pct is missing" {
+    command -v pct | grep -q "^$BATS_TEST_DIRNAME/mocks/" || skip "needs the mock pct"
+    [ ! -e /usr/sbin/pct ] || skip "this machine has a real pct"
+
+    PATH="/usr/bin:/bin" run "$SCRIPT" --dry-run
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Can't find pct"* ]]
+}
+
+@test "fails when the container list can't be read" {
+    export MOCK_PCT_LIST="100:running"
+    export MOCK_PCT_FAIL_LIST=1
+
+    run "$SCRIPT"
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Could not get the list of containers"* ]]
+    [[ "$output" != *"Results:"* ]]
+}
+
+@test "a host without containers is not an error" {
+    export MOCK_PCT_LIST=""
+
+    run "$SCRIPT"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"0 succeeded, 0 failed, 0 skipped"* ]]
+}
+
+@test "--version works without Proxmox" {
+    PATH="/usr/bin:/bin" run "$SCRIPT" --version
+    [ "$status" -eq 0 ]
+    [[ "$output" =~ ^lxc-update\ [0-9]+\.[0-9]+ ]]
 }
