@@ -8,6 +8,11 @@
 
 set -uo pipefail
 
+VERSION="2.1"
+
+# cron only searches /usr/bin and /bin, but Proxmox keeps pct in /usr/sbin
+export PATH="$PATH:/usr/sbin:/sbin"
+
 # -----------------------------------------------------------------------------
 # Configuration (override via environment variables)
 # -----------------------------------------------------------------------------
@@ -53,6 +58,7 @@ usage() {
     echo "  -n, --dry-run           Show what would happen without starting/stopping containers"
     echo "                          or updating packages."
     echo "      --no-snapshot       Don't take a snapshot before updating."
+    echo "  -V, --version           Show the version."
     echo "  -h, --help              Show this help message."
     echo ""
     echo "Package manager (apt, dnf, or yum) is auto-detected per container - no"
@@ -91,6 +97,10 @@ while [[ $# -gt 0 ]]; do
         --no-snapshot)
             SNAPSHOT_KEEP=0
             shift
+            ;;
+        -V|--version)
+            echo "lxc-update $VERSION"
+            exit 0
             ;;
         -h|--help)
             usage
@@ -317,6 +327,11 @@ fi
 # Pre-flight Checks
 # -----------------------------------------------------------------------------
 
+if ! command -v pct &>/dev/null; then
+    log_error "Can't find pct - this has to run on a Proxmox VE host."
+    exit 1
+fi
+
 if ! ping -c1 -W2 8.8.8.8 &>/dev/null; then
     log_error "No internet connection."
     exit 1
@@ -336,7 +351,10 @@ if [[ ${#TARGET_CONTAINERS[@]} -gt 0 ]]; then
     CTIDS="${TARGET_CONTAINERS[*]}"
     log_info "Targeting explicitly requested container(s): $CTIDS (exclude list ignored)"
 else
-    CTIDS=$(pct list | awk 'NR>1 {print $1}')
+    if ! CTIDS=$(pct list 2>> "$LOGFILE" | awk 'NR>1 {print $1}'); then
+        log_error "Could not get the list of containers from pct (details in $LOGFILE)"
+        exit 1
+    fi
 fi
 
 SUCCESS=0

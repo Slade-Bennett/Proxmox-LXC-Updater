@@ -67,6 +67,7 @@ lxc-update
 | `-c, --container <CTID>` | Update only this container. Repeatable or comma-separated (`-c 100,105`). Bypasses the exclude list, since an explicit target is an explicit request. |
 | `-n, --dry-run` | Show what would happen without starting/stopping containers or updating packages. |
 | `--no-snapshot` | Don't take a snapshot before updating. |
+| `-V, --version` | Show the installed version. |
 | `-h, --help` | Show the help message. |
 
 ```bash
@@ -137,7 +138,7 @@ Every path is overridable via environment variable, mainly useful for testing wi
 1. Acquires exclusive lock using `flock` to prevent concurrent runs
 2. Cleans up log files older than 30 days
 3. Loads exclude list from `/etc/lxc-update/exclude.list`
-4. Verifies internet connectivity via ping to `8.8.8.8`
+4. Checks that `pct` is available, then verifies internet connectivity via ping to `8.8.8.8`
 5. Retrieves list of all containers using `pct list`
 6. For each container:
    - Skips if in exclude list or a template
