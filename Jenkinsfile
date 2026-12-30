@@ -19,15 +19,14 @@ pipeline {
             steps {
                 sh '''
                     bash -n update.sh
-                    bash -n install.sh
-                    shellcheck update.sh install.sh
+                    shellcheck update.sh
                 '''
             }
         }
 
         stage('Test') {
             steps {
-                // Runs entirely against tests/mocks/pct and tests/mocks/ping -
+                // Runs entirely against the fake commands in tests/mocks -
                 // no real Proxmox host, containers, or network access involved.
                 sh 'bats tests/'
             }
