@@ -3,10 +3,10 @@
 </p>
 
 <p align="center">
-  <a href="update.sh"><img src="https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FSlade-Bennett%2FProxmox-LXC-Updater%2Fmain%2Fupdate.sh&search=%5EVERSION%3D%22(%5B0-9.%5D%2B)%22&replace=%241&flags=m&label=version&labelColor=2b3034&color=c4342d" alt="Current version"></a>
+  <a href="update.sh"><img src="https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FSlade-Bennett%2Fpve-lxc-update%2Fmain%2Fupdate.sh&search=%5EVERSION%3D%22(%5B0-9.%5D%2B)%22&replace=%241&flags=m&label=version&labelColor=2b3034&color=c4342d" alt="Current version"></a>
   <img src="https://img.shields.io/badge/Proxmox%20VE-LXC-c4342d?labelColor=2b3034&logo=proxmox&logoColor=white" alt="For Proxmox VE containers">
   <img src="https://img.shields.io/badge/works%20with-apt%20%7C%20dnf%20%7C%20yum-c4342d?labelColor=2b3034" alt="Works with apt, dnf and yum">
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Slade-Bennett/Proxmox-LXC-Updater?labelColor=2b3034&color=c4342d" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Slade-Bennett/pve-lxc-update?labelColor=2b3034&color=c4342d" alt="License"></a>
 </p>
 
 LXC Updater updates the packages in all your Proxmox containers with one command. It works out which package manager each container uses, takes a snapshot before changing anything so you can undo a bad update, and puts containers that were stopped back the way they were.
@@ -16,7 +16,7 @@ LXC Updater updates the packages in all your Proxmox containers with one command
 Run this as root on the Proxmox host:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Slade-Bennett/Proxmox-LXC-Updater/main/update.sh -o /usr/bin/lxc-update && chmod +x /usr/bin/lxc-update
+curl -fsSL https://raw.githubusercontent.com/Slade-Bennett/pve-lxc-update/main/update.sh -o /usr/bin/lxc-update && chmod +x /usr/bin/lxc-update
 ```
 
 Then see what it would do, without changing anything:
