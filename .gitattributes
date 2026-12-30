@@ -1,0 +1,4 @@
+# Bash scripts break with Windows line endings, so use Linux ones everywhere
+* text=auto eol=lf
+*.png binary
+*.gif binary

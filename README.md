@@ -25,7 +25,7 @@ Then see what it would do, without changing anything:
 lxc-update --dry-run
 ```
 
-To update to a newer version, run the install command again. Your settings are kept.
+To update to a newer version, run the install command again while no update is running. Your settings are kept.
 
 <p align="center">
   <img src="assets/demo.gif" alt="lxc-update updating three containers and skipping two, then listing the snapshot it took" width="820">
@@ -246,11 +246,11 @@ If you used cron instead, remove the line with `crontab -e`. Snapshots stay unti
 The tests run against stand-ins for `pct` and `systemctl`, so they need no Proxmox host and touch no real containers or timers. You need [Bats](https://github.com/bats-core/bats-core) and `shellcheck`.
 
 ```bash
-shellcheck update.sh install.sh
+shellcheck update.sh
 bats tests/
 ```
 
-The `Jenkinsfile` runs the same checks. `install.sh` installs from a clone of the repository instead of the command above.
+The `Jenkinsfile` runs the same checks.
 
 ---
 
