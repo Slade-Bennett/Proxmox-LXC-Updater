@@ -1,211 +1,215 @@
-# LXC Container Update Script
+<p align="center">
+  <img src="assets/banner.png" alt="LXC Updater: updates every container on a Proxmox host" width="100%">
+</p>
 
-A bash script for automating package updates across all LXC containers on a Proxmox VE host.
+<p align="center">
+  <a href="update.sh"><img src="https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FSlade-Bennett%2FProxmox-LXC-Updater%2Fmain%2Fupdate.sh&search=%5EVERSION%3D%22(%5B0-9.%5D%2B)%22&replace=%241&flags=m&label=version&labelColor=2b3034&color=c4342d" alt="Current version"></a>
+  <img src="https://img.shields.io/badge/Proxmox%20VE-LXC-c4342d?labelColor=2b3034&logo=proxmox&logoColor=white" alt="For Proxmox VE containers">
+  <img src="https://img.shields.io/badge/works%20with-apt%20%7C%20dnf%20%7C%20yum-c4342d?labelColor=2b3034" alt="Works with apt, dnf and yum">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Slade-Bennett/Proxmox-LXC-Updater?labelColor=2b3034&color=c4342d" alt="License"></a>
+</p>
 
-## Features
+LXC Updater updates the packages in all your Proxmox containers with one command. It works out which package manager each container uses, takes a snapshot first so you can undo a bad update, and puts containers that were stopped back the way they were.
 
-- Automatically updates all LXC containers, auto-detecting `apt`, `dnf`, or `yum` per container at runtime
-- Takes a snapshot before each update, where the storage supports it
-- Handles stopped containers (starts them, updates, then shuts them down cleanly)
-- Skips templates
-- Prevents concurrent runs with `flock`-based locking
-- Pre-flight internet connectivity check
-- External exclude list configuration file
-- Automatic log rotation (30-day retention)
-- Results summary with success/failure/skipped counts
-- Color-coded output
+## Install
 
-## Requirements
-
-- Proxmox VE host
-- Root access
-- LXC containers with `apt`, `dnf`, or `yum` available (Debian/Ubuntu, Fedora/RHEL/Rocky/Alma, and older CentOS/RHEL7-era containers are all supported). The package manager is auto-detected per container — no configuration needed, and a mix of distributions across containers is fine.
-
-## Installation
-
-### Quick Install
-
-Clone the repo to your Proxmox host and run the installer:
+Run this as root on the Proxmox host:
 
 ```bash
-git clone https://github.com/Slade-Bennett/Proxmox-LXC-Updater.git && cd Proxmox-LXC-Updater
-chmod +x install.sh
-sudo ./install.sh
+curl -fsSL https://raw.githubusercontent.com/Slade-Bennett/Proxmox-LXC-Updater/main/update.sh -o /usr/bin/lxc-update && chmod +x /usr/bin/lxc-update
 ```
 
-The installer will:
-- Copy the script to `/usr/bin/lxc-update`
-- Create `/etc/lxc-update/` config directory
-- Create an empty exclude list file
-- Create the log directory
+Then see what it would do, without changing anything:
 
-### Manual Install
+```bash
+lxc-update --dry-run
+```
 
-1. Copy the script to your Proxmox host:
-   ```bash
-   scp update.sh root@proxmox:/usr/bin/lxc-update
-   chmod +x /usr/bin/lxc-update
-   ```
+To update to a newer version, run the install command again. Your settings are kept.
 
-2. Create the config directory:
-   ```bash
-   mkdir -p /etc/lxc-update
-   cp exclude.list.example /etc/lxc-update/exclude.list
-   ```
+<p align="center">
+  <img src="assets/demo.gif" alt="lxc-update updating three containers and skipping two, then listing the snapshot it took" width="820">
+  <br>
+  <sub>Recorded with simulated containers, with the waiting shortened.</sub>
+</p>
+
+## What it does
+
+Containers are updated one at a time. For each one:
+
+| Step | What happens |
+|---|---|
+| **Check** | Skips templates and anything on your [exclude list](#skipping-containers) |
+| **Start** | Starts the container if it was stopped |
+| **Detect** | Looks for `dnf`, `yum` or `apt-get` inside the container |
+| **Snapshot** | Takes a snapshot where the storage supports it, and keeps the two newest |
+| **Update** | Upgrades all packages, then removes ones no longer needed |
+| **Restore** | Shuts the container down again if it was stopped before |
+
+Containers that were already running stay running. One that fails or hangs is counted as failed, and the rest still get updated.
+
+> [!NOTE]
+> Containers need internet access. Those using another package manager, such as `apk` on Alpine, are counted as failed. Add them to the exclude list.
 
 ## Usage
 
-Run manually:
 ```bash
-lxc-update
+lxc-update                    # update every container
+lxc-update --dry-run          # show what would happen
+lxc-update -c 105             # update one container
+lxc-update -c 100,105         # update several
 ```
 
-### Options
+| Option | What it does |
+|---|---|
+| `-c`, `--container <ID>` | Updates only these containers, even if they are on the exclude list |
+| `-n`, `--dry-run` | Shows what would happen without changing anything |
+| `--no-snapshot` | Doesn't take snapshots |
+| `-V`, `--version` | Shows the installed version |
+| `-h`, `--help` | Shows the help |
 
-| Flag | Description |
-|------|-------------|
-| `-c, --container <CTID>` | Update only this container. Repeatable or comma-separated (`-c 100,105`). Bypasses the exclude list, since an explicit target is an explicit request. |
-| `-n, --dry-run` | Show what would happen without starting/stopping containers or updating packages. |
-| `--no-snapshot` | Don't take a snapshot before updating. |
-| `-V, --version` | Show the installed version. |
-| `-h, --help` | Show the help message. |
+## Undoing an update
 
-```bash
-lxc-update --dry-run          # preview a full run
-lxc-update -c 105              # update just container 105, even if it's on the exclude list
-```
-
-### Undoing an Update
-
-Before updating a container, the script takes a snapshot named `lxc-update-<date>-<time>` and keeps the two newest per container. It never touches snapshots you made yourself.
+Find the snapshot, then go back to it:
 
 ```bash
-pct listsnapshot 105                              # find the snapshot
-pct rollback 105 lxc-update-20260128-030000       # go back to it
+pct listsnapshot 105
+pct rollback 105 lxc-update-20260128-030000
 ```
 
-A rollback returns the **whole container** to that moment, so any data written since is lost. On ZFS you can only roll back to the newest snapshot.
+> [!WARNING]
+> A rollback returns the **whole container** to that moment. Any data written since is lost.
 
-Containers on storage without snapshot support, or with a bind mount, are updated without one and the output says so. If a snapshot should have worked but failed, for example because the storage is full, the container isn't updated and counts as failed. Snapshots grow as the container changes, so watch free space on thin-provisioned storage.
+Snapshots are named `lxc-update-<date>-<time>`. Only the script's own older ones are removed, never yours.
 
-### Scheduled Updates (Cron)
+<details>
+<summary><b>When there is no snapshot, and other limits</b></summary>
 
-Add to root's crontab for automatic weekly updates:
+- Containers on storage without snapshot support, or with a bind mount, are updated without one. The output says so.
+- If a snapshot should have worked but failed, for example because the storage is full, the container is not updated and counts as failed.
+- On ZFS you can only roll back to the newest snapshot.
+- Snapshots grow as the container changes, so watch the free space on thin-provisioned storage.
+
+</details>
+
+## Skipping containers
+
+Put one container ID per line in `/etc/lxc-update/exclude.list`:
+
 ```bash
-crontab -e
+mkdir -p /etc/lxc-update
+echo 105 >> /etc/lxc-update/exclude.list
 ```
+
+Lines starting with `#` are ignored.
+
+## Running it on a schedule
+
+Open root's schedule with `crontab -e` and add this line to run it every Sunday at 3:00 AM:
 
 ```cron
-# Run every Sunday at 3:00 AM
-0 3 * * 0 /usr/bin/lxc-update >> /var/log/lxc-update/cron.log 2>&1
+0 3 * * 0 /usr/bin/lxc-update >/dev/null
 ```
 
-## Configuration
+Each run is still written to `/var/log/lxc-update/`, in one file per day that is kept for 30 days. Only one run can be active at a time.
 
-### Excluding Containers
+## Settings
 
-Edit `/etc/lxc-update/exclude.list` and add one CTID per line:
+<details>
+<summary><b>Environment variables</b></summary>
 
-```
-# Lines starting with # are ignored
-100
-105
-110
-```
+| Variable | Default | What it sets |
+|---|---|---|
+| `LXC_UPDATE_SNAPSHOT_KEEP` | `2` | Snapshots to keep per container. `0` turns snapshots off |
+| `LXC_UPDATE_CONTAINER_TIMEOUT` | `600` | Seconds allowed for each package manager step |
+| `LXC_UPDATE_SHUTDOWN_TIMEOUT` | `60` | Seconds allowed for a clean shutdown before it is forced |
+| `LXC_UPDATE_RETRY_DELAY` | `10` | Seconds between tries when a container that was just started has no network yet |
+| `LXC_UPDATE_LOG_RETENTION_DAYS` | `30` | Days to keep log files |
+| `LXC_UPDATE_LOGDIR` | `/var/log/lxc-update` | Where logs go |
+| `LXC_UPDATE_EXCLUDE_FILE` | `/etc/lxc-update/exclude.list` | The exclude list |
+| `LXC_UPDATE_LOCKFILE` | `/tmp/lxc-update.lock` | Prevents two runs at once |
 
-Or use the command line:
+Set one for a single run by putting it in front of the command:
+
 ```bash
-echo "100" >> /etc/lxc-update/exclude.list
+LXC_UPDATE_SNAPSHOT_KEEP=5 lxc-update
 ```
 
-### Configuration Variables
+In a crontab, put it on its own line above the schedule.
 
-Every path is overridable via environment variable, mainly useful for testing without touching real system paths:
+</details>
 
-| Variable | Env Var Override | Default | Description |
-|----------|-------------------|---------|-------------|
-| `LOGDIR` | `LXC_UPDATE_LOGDIR` | `/var/log/lxc-update` | Log file directory |
-| `LOCKFILE` | `LXC_UPDATE_LOCKFILE` | `/tmp/lxc-update.lock` | Lock file path |
-| `EXCLUDE_FILE` | `LXC_UPDATE_EXCLUDE_FILE` | `/etc/lxc-update/exclude.list` | Exclude list file |
-| `LOG_RETENTION_DAYS` | `LXC_UPDATE_LOG_RETENTION_DAYS` | `30` | Days to keep log files |
-| `CONTAINER_TIMEOUT` | `LXC_UPDATE_CONTAINER_TIMEOUT` | `600` | Seconds allowed per package manager step before a container is treated as hung |
-| `SHUTDOWN_TIMEOUT` | `LXC_UPDATE_SHUTDOWN_TIMEOUT` | `60` | Seconds to wait for a clean shutdown before forcing it |
-| `RETRY_DELAY` | `LXC_UPDATE_RETRY_DELAY` | `10` | Seconds between tries when a just-started container has no network yet |
-| `SNAPSHOT_KEEP` | `LXC_UPDATE_SNAPSHOT_KEEP` | `2` | Snapshots to keep per container (`0` = don't take any) |
+<details>
+<summary><b>Exit codes</b></summary>
 
-## How It Works
+| Code | Meaning |
+|---|---|
+| `0` | Everything was updated or skipped |
+| `1` | At least one container failed, or the run could not start |
+| `2` | An option was not recognized |
 
-1. Acquires exclusive lock using `flock` to prevent concurrent runs
-2. Cleans up log files older than 30 days
-3. Loads exclude list from `/etc/lxc-update/exclude.list`
-4. Checks that `pct` is available, then verifies internet connectivity via ping to `8.8.8.8`
-5. Retrieves list of all containers using `pct list`
-6. For each container:
-   - Skips if in exclude list or a template
-   - Starts container if stopped (remembers original state)
-   - Waits for container to be ready (up to 10 seconds)
-   - Detects the package manager present (checks for `dnf`, then `yum`, then `apt-get`, via `sh -c 'command -v …'` inside the container — not inferred from an OS name, so it stays correct even if a container's OS changes)
-   - Takes a snapshot and removes its own older ones
-   - Updates packages using whichever manager was detected, each step bounded by a timeout so one hung container can't block the rest of the run:
-     - **apt**: `apt-get update`, `upgrade -y`, `autoremove -y`, noninteractively (`DEBIAN_FRONTEND=noninteractive`, existing conffiles kept on conflict). A repository that can't be reached counts as a failure
-     - **dnf**: `dnf upgrade --refresh -y` (refreshes metadata and upgrades in one step), `dnf autoremove -y`
-     - **yum**: `yum update -y`, `yum autoremove -y`
-   - If no supported package manager is found, the container is counted as failed
-   - Restores original stopped state if applicable, including when the container fails to start or has no supported package manager
-7. Displays summary with success/failure/skipped counts
+</details>
 
-## Output Example
+## Troubleshooting
 
-```
-Starting LXC updates: Wed Jan 28 10:00:00 UTC 2026
+Start with the newest file in `/var/log/lxc-update/`. It holds the full output of the package managers, which the screen leaves out.
 
-Updating container 100...
-Finished container 100
+<details>
+<summary><b>&quot;Failed package update&quot;</b></summary>
 
-Updating container 101...
-Finished container 101
+The container couldn't download its package lists. Check its network first, then its repositories. A single repository that can't be reached is enough to fail an apt container.
 
-Skipping container 105 (excluded)
-
-Update complete: Wed Jan 28 10:05:00 UTC 2026
-Results: 2 succeeded, 0 failed, 1 skipped
+```bash
+pct exec 105 -- apt-get update
 ```
 
-## Limitations
+</details>
 
-- Supports containers using `apt`, `dnf`, or `yum`; containers using other package managers (e.g. `apk`, `zypper`, `pacman`) are skipped and counted as failed
-- Requires containers to have network access
-- No parallel execution (updates containers sequentially)
+<details>
+<summary><b>&quot;No internet connection&quot;</b></summary>
 
-## Continuous Integration (Jenkins)
+The host pings `8.8.8.8` before it starts. If your firewall blocks ping, the script stops here even when the internet works.
 
-This repo includes a `Jenkinsfile` that lints the script and runs a test suite against a mocked `pct` command — no real Proxmox host or containers involved, so it's safe to run on any Jenkins worker with `shellcheck` and [Bats](https://github.com/bats-core/bats-core) installed.
+</details>
 
-Pipeline stages: **Lint** (`bash -n` + `shellcheck` on both scripts) → **Test** (`bats tests/`, exercising exclude-list handling, snapshots, templates, stopped/running state restoration, apt/dnf/yum detection and failure paths, and unsupported-package-manager handling, all against `tests/mocks/pct`, a fake `pct` command scripted via environment variables).
+<details>
+<summary><b>&quot;Could not take a snapshot&quot;</b></summary>
 
-Real end-to-end testing against actual LXC containers would require a Jenkins agent with `pct` access on the Proxmox host itself, which is a much bigger privilege grant than this pipeline needs — the mocked test suite is the intended way to validate logic changes.
+The log has the reason, usually full storage or a container locked by a backup. Fix that and run it again, or update without a snapshot:
 
-## Repository Files
+```bash
+lxc-update --no-snapshot -c 105
+```
 
-| File | Description |
-|------|-------------|
-| `update.sh` | Main update script |
-| `install.sh` | Installer script |
-| `exclude.list.example` | Example exclude list template |
-| `LICENSE` | MIT License |
+</details>
 
-## Installed Files
+<details>
+<summary><b>&quot;Could not detect a supported package manager&quot;</b></summary>
 
-| Path | Description |
-|------|-------------|
-| `/usr/bin/lxc-update` | Installed script |
-| `/etc/lxc-update/exclude.list` | Container exclusion list |
-| `/var/log/lxc-update/` | Log directory |
-| `/var/log/lxc-update/YYYY-MM-DD.log` | Daily log files |
-| `/tmp/lxc-update.lock` | Lock file (auto-released) |
+The container doesn't have `apt-get`, `dnf` or `yum`. Add it to the exclude list.
 
-## 📜 License
+</details>
 
-This project is licensed under the **[MIT License](LICENSE)** - feel free to use, modify, and distribute.
+## Uninstall
+
+```bash
+rm /usr/bin/lxc-update
+rm -r /etc/lxc-update /var/log/lxc-update
+```
+
+Remove the line from `crontab -e` as well if you added one. Snapshots stay until you delete them with `pct delsnapshot`.
+
+## Development
+
+The tests run against a stand-in for `pct`, so they need no Proxmox host and touch no real containers. You need [Bats](https://github.com/bats-core/bats-core) and `shellcheck`.
+
+```bash
+shellcheck update.sh install.sh
+bats tests/
+```
+
+The `Jenkinsfile` runs the same checks. `install.sh` installs from a clone of the repository instead of the command above.
 
 ---
+
+Setting up a new Proxmox node? See [PVE Primer](https://github.com/Slade-Bennett/pve-primer).
