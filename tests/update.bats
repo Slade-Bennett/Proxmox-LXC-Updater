@@ -18,6 +18,17 @@ setup() {
     unset MOCK_PCT_FAIL_FIRST_TRY MOCK_PCT_TEMPLATES MOCK_PCT_NO_SNAPSHOT MOCK_PCT_FAIL_SNAPSHOT MOCK_PCT_SNAPSHOTS MOCK_PCT_FAIL_LIST
     unset LXC_UPDATE_SNAPSHOT_KEEP
 
+    # --schedule must never touch the real systemd or crontab
+    export LXC_UPDATE_UNIT_DIR="$TEST_TMPDIR/units"
+    export LXC_UPDATE_STAMP_DIR="$TEST_TMPDIR/timers"
+    export LXC_UPDATE_INSTALL_PATH="$TEST_TMPDIR/lxc-update"
+    export MOCK_SYSTEMCTL_DIR="$TEST_TMPDIR"
+    unset MOCK_SYSTEMCTL_FAIL MOCK_CRONTAB
+    mkdir -p "$LXC_UPDATE_UNIT_DIR"
+    install -m 755 /dev/null "$LXC_UPDATE_INSTALL_PATH"
+    TIMER="$LXC_UPDATE_UNIT_DIR/lxc-update.timer"
+    SERVICE="$LXC_UPDATE_UNIT_DIR/lxc-update.service"
+
     export PATH="$BATS_TEST_DIRNAME/mocks:$PATH"
     SCRIPT="$BATS_TEST_DIRNAME/../update.sh"
 }
@@ -341,4 +352,108 @@ teardown() {
     PATH="/usr/bin:/bin" run "$SCRIPT" --version
     [ "$status" -eq 0 ]
     [[ "$output" =~ ^lxc-update\ [0-9]+\.[0-9]+ ]]
+}
+
+@test "--schedule sets up a weekly timer and starts nothing" {
+    run "$SCRIPT" --schedule
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Schedule: on (Sun 03:00)"* ]]
+    [[ "$output" == *"Next run: "* ]]
+    grep -q "^OnCalendar=Sun 03:00$" "$TIMER"
+    grep -q "^ExecStart=$LXC_UPDATE_INSTALL_PATH$" "$SERVICE"
+    grep -q "^systemctl enable .*lxc-update.timer" "$TEST_TMPDIR/calls"
+    [ ! -s "$MOCK_PCT_CALL_LOG" ]
+}
+
+@test "a missed run waits until Proxmox has started its containers" {
+    run "$SCRIPT" --schedule
+    grep -q "^Persistent=true$" "$TIMER"
+    grep -q "^After=.*pve-guests.service" "$SERVICE"
+}
+
+@test "--schedule takes daily or a systemd time, and replaces the old schedule" {
+    run "$SCRIPT" --schedule daily
+    [ "$status" -eq 0 ]
+    grep -q "^OnCalendar=03:00$" "$TIMER"
+
+    run "$SCRIPT" --schedule "Sat 22:00"
+    [ "$status" -eq 0 ]
+    [ "$(grep OnCalendar "$TIMER")" = "OnCalendar=Sat 22:00" ]
+}
+
+@test "changing the schedule doesn't count as a missed run" {
+    mkdir -p "$LXC_UPDATE_STAMP_DIR"
+    touch -d "2026-01-01" "$LXC_UPDATE_STAMP_DIR/stamp-lxc-update.timer"
+
+    run "$SCRIPT" --schedule daily
+    [ "$status" -eq 0 ]
+    [ -n "$(find "$LXC_UPDATE_STAMP_DIR/stamp-lxc-update.timer" -mmin -1)" ]
+}
+
+@test "--schedule off removes the timer, also when there is none" {
+    "$SCRIPT" --schedule
+    run "$SCRIPT" --schedule off
+    [ "$status" -eq 0 ]
+    [ ! -e "$TIMER" ]
+    [ ! -e "$SERVICE" ]
+
+    run "$SCRIPT" --schedule off
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"not scheduled"* ]]
+}
+
+@test "--schedule status says whether it is on" {
+    run "$SCRIPT" --schedule status
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Schedule: off"* ]]
+
+    "$SCRIPT" --schedule
+    run "$SCRIPT" --schedule status
+    [[ "$output" == *"Schedule: on"* ]]
+    [[ "$output" == *"Last run: none"* ]]
+}
+
+@test "--schedule stops when cron already runs the script" {
+    export MOCK_CRONTAB="0 3 * * 0 /usr/bin/lxc-update >/dev/null"
+
+    run "$SCRIPT" --schedule
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Cron already runs lxc-update"* ]]
+    [[ "$output" == *"$MOCK_CRONTAB"* ]]
+    [ ! -e "$TIMER" ]
+}
+
+@test "--schedule ignores cron lines that are commented out" {
+    export MOCK_CRONTAB="# 0 3 * * 0 /usr/bin/lxc-update"
+
+    run "$SCRIPT" --schedule
+    [ "$status" -eq 0 ]
+}
+
+@test "--schedule refuses bad times and other options" {
+    for args in "sometimes" "--dry-run" "daily -c 100"; do
+        # shellcheck disable=SC2086
+        run "$SCRIPT" --schedule $args
+        [ "$status" -eq 2 ]
+    done
+    run "$SCRIPT" --no-snapshot --schedule
+    [ "$status" -eq 2 ]
+    [ ! -e "$TIMER" ]
+}
+
+@test "--schedule needs the script to be installed" {
+    rm "$LXC_UPDATE_INSTALL_PATH"
+
+    run "$SCRIPT" --schedule
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Install the script"* ]]
+    [ ! -e "$TIMER" ]
+}
+
+@test "--schedule fails when systemd refuses the timer" {
+    export MOCK_SYSTEMCTL_FAIL="enable"
+
+    run "$SCRIPT" --schedule
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Could not turn on"* ]]
 }

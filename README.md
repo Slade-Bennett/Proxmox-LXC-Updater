@@ -65,6 +65,7 @@ lxc-update -c 100,105         # update several
 | `-c`, `--container <ID>` | Updates only these containers, even if they are on the exclude list |
 | `-n`, `--dry-run` | Shows what would happen without changing anything |
 | `--no-snapshot` | Doesn't take snapshots |
+| `--schedule [WHEN]` | Runs it [automatically](#running-it-on-a-schedule) |
 | `-V`, `--version` | Shows the installed version |
 | `-h`, `--help` | Shows the help |
 
@@ -105,13 +106,39 @@ Lines starting with `#` are ignored.
 
 ## Running it on a schedule
 
-Open root's schedule with `crontab -e` and add this line to run it every Sunday at 3:00 AM:
+Once it has worked by hand, let it run every Sunday at 3:00 AM:
+
+```bash
+lxc-update --schedule
+```
+
+| Command | What it does |
+|---|---|
+| `lxc-update --schedule daily` | Runs every day at 3:00 AM |
+| `lxc-update --schedule "Sat 22:00"` | Runs at a time you choose |
+| `lxc-update --schedule status` | Shows the schedule, the next run and how the last one went |
+| `lxc-update --schedule off` | Turns it off |
+
+This sets up a systemd timer. If the host was off at the scheduled time, the update runs after the next boot, once Proxmox has started its containers.
+
+Each run is written to `/var/log/lxc-update/`, in one file per day that is kept for 30 days. Only one run can be active at a time.
+
+<details>
+<summary><b>More about times, and using cron instead</b></summary>
+
+Times use systemd's format. To check one before using it:
+
+```bash
+systemd-analyze calendar "*-*-01 04:00"    # the 1st of every month at 4:00 AM
+```
+
+If you prefer cron, add this line with `crontab -e`. Use one or the other: `--schedule` won't turn on while cron runs `lxc-update`, so containers aren't updated twice.
 
 ```cron
 0 3 * * 0 /usr/bin/lxc-update >/dev/null
 ```
 
-Each run is still written to `/var/log/lxc-update/`, in one file per day that is kept for 30 days. Only one run can be active at a time.
+</details>
 
 ## Settings
 
@@ -135,7 +162,12 @@ Set one for a single run by putting it in front of the command:
 LXC_UPDATE_SNAPSHOT_KEEP=5 lxc-update
 ```
 
-In a crontab, put it on its own line above the schedule.
+For scheduled runs, open the service's settings with `systemctl edit lxc-update.service` and add:
+
+```ini
+[Service]
+Environment=LXC_UPDATE_SNAPSHOT_KEEP=5
+```
 
 </details>
 
@@ -145,8 +177,8 @@ In a crontab, put it on its own line above the schedule.
 | Code | Meaning |
 |---|---|
 | `0` | Everything was updated or skipped |
-| `1` | At least one container failed, or the run could not start |
-| `2` | An option was not recognized |
+| `1` | At least one container failed, or it could not start |
+| `2` | An option or its value was not recognized |
 
 </details>
 
@@ -193,15 +225,16 @@ The container doesn't have `apt-get`, `dnf` or `yum`. Add it to the exclude list
 ## Uninstall
 
 ```bash
+lxc-update --schedule off
 rm /usr/bin/lxc-update
 rm -r /etc/lxc-update /var/log/lxc-update
 ```
 
-Remove the line from `crontab -e` as well if you added one. Snapshots stay until you delete them with `pct delsnapshot`.
+If you used cron instead, remove the line with `crontab -e`. Snapshots stay until you delete them with `pct delsnapshot`.
 
 ## Development
 
-The tests run against a stand-in for `pct`, so they need no Proxmox host and touch no real containers. You need [Bats](https://github.com/bats-core/bats-core) and `shellcheck`.
+The tests run against stand-ins for `pct` and `systemctl`, so they need no Proxmox host and touch no real containers or timers. You need [Bats](https://github.com/bats-core/bats-core) and `shellcheck`.
 
 ```bash
 shellcheck update.sh install.sh
