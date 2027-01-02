@@ -6,6 +6,7 @@
   <a href="update.sh"><img src="https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FSlade-Bennett%2Fpve-lxc-update%2Fmain%2Fupdate.sh&search=%5EVERSION%3D%22(%5B0-9.%5D%2B)%22&replace=%241&flags=m&label=version&labelColor=2b3034&color=c4342d" alt="Current version"></a>
   <img src="https://img.shields.io/badge/Proxmox%20VE-LXC-c4342d?labelColor=2b3034&logo=proxmox&logoColor=white" alt="For Proxmox VE containers">
   <img src="https://img.shields.io/badge/works%20with-apt%20%7C%20dnf%20%7C%20yum-c4342d?labelColor=2b3034" alt="Works with apt, dnf and yum">
+  <a href="https://github.com/Slade-Bennett/pve-lxc-update/actions/workflows/tests.yml"><img src="https://img.shields.io/github/actions/workflow/status/Slade-Bennett/pve-lxc-update/tests.yml?branch=main&label=tests&labelColor=2b3034" alt="Tests status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/Slade-Bennett/pve-lxc-update?labelColor=2b3034&color=c4342d" alt="License"></a>
 </p>
 
@@ -250,7 +251,7 @@ shellcheck update.sh
 bats tests/
 ```
 
-The `Jenkinsfile` runs the same checks.
+GitHub Actions runs the same checks on every push, and the `Jenkinsfile` runs them in my home lab.
 
 ---
 
