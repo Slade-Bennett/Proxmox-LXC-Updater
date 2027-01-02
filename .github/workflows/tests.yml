@@ -1,0 +1,29 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install the test tools
+        run: sudo apt-get update && sudo apt-get install -y bats shellcheck
+
+      - name: Lint
+        run: |
+          bash -n update.sh
+          shellcheck update.sh
+
+      - name: Test
+        run: bats tests/
